@@ -1,0 +1,82 @@
+name: TCF live registration probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install browser test dependency on runner
+        run: |
+          python -m pip install --disable-pip-version-check 'playwright==1.57.0'
+          python -m playwright install chromium
+      - name: Read official live registration page
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime
+          import os
+          import re
+          import sys
+          from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
+
+          url = "https://www.alliance-francaise.ca/en/exams/tests/informations-about-tcf-canada/tcf-canada"
+          panels = {"E-TCF Canada": "#datetime_344", "P-TCF Canada": "#datetime_347"}
+          unavailable = "No sessions currently available"
+          report = []
+          failed = False
+
+          def log(message):
+              print(message, flush=True)
+              report.append(message)
+
+          log(f"Checked at {datetime.datetime.now(datetime.timezone.utc).isoformat()}")
+          log("Public registration page: " + url)
+          try:
+              with sync_playwright() as pw:
+                  browser = pw.chromium.launch()
+                  page = browser.new_page()
+                  try:
+                      response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                      log(f"Initial HTTP status: {response.status if response else 'unknown'}")
+                      # Give the site's normal loading/verification process time to finish.
+                      # No CAPTCHA solving, proxy, or access-control bypass.
+                      page.locator("#datetime_344 load-courses > div:visible").first.wait_for(timeout=35000)
+                      page.locator("#datetime_347 load-courses > div:visible").first.wait_for(timeout=20000)
+
+                      for name, selector in panels.items():
+                          text = page.locator(selector).inner_text(timeout=10000).strip()
+                          log(f"\n{name}")
+                          log(text or "[empty visible panel]")
+                          if text.casefold() == unavailable.casefold():
+                              log("RESULT: verified unavailable listing.")
+                          elif text and re.search(r"\b(North York|Mississauga|Oakville|Toronto|Spadina)\b", text, re.I):
+                              log("RESULT: sessions listed; manual registration verification required.")
+                              relevant = bool(re.search(r"\b(North York|Mississauga)\b", text, re.I))
+                              log("Target centre mentioned in panel: " + ("YES" if relevant else "NO"))
+                          else:
+                              failed = True
+                              log("RESULT: unknown/incomplete listing; not evidence of no availability.")
+                      log(f"Final page URL: {page.url}")
+                  except PlaywrightTimeout:
+                      failed = True
+                      log("RESULT: live panels did not load before timeout; availability unknown.")
+                      log("Page title: " + page.title())
+                      log("Final page URL: " + page.url.split("?")[0])
+                  finally:
+                      browser.close()
+          except Exception as exc:
+              failed = True
+              log(f"RESULT: browser error {type(exc).__name__}: {exc}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## TCF Canada one-time live probe\n\n")
+              for line in report:
+                  summary.write(line.replace("<", "&lt;").replace(">", "&gt;") + "\n\n")
+              summary.write("No booking, payment, or recurring monitor was performed.\n")
+          sys.exit(1 if failed else 0)
+          PY
