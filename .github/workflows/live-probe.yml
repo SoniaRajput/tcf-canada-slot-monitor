@@ -46,8 +46,15 @@ jobs:
                       log(f"Initial HTTP status: {response.status if response else 'unknown'}")
                       # Give the site's normal loading/verification process time to finish.
                       # No CAPTCHA solving, proxy, or access-control bypass.
-                      page.locator("#datetime_344 load-courses > div:visible").first.wait_for(timeout=35000)
-                      page.locator("#datetime_347 load-courses > div:visible").first.wait_for(timeout=20000)
+                      page.wait_for_function(
+                          """selectors => selectors.every(selector => {
+                              const panel = document.querySelector(selector);
+                              if (!panel) return false;
+                              const text = panel.innerText.trim();
+                              return text.length > 0 && !/loading|please wait/i.test(text);
+                          })""",
+                          arg=list(panels.values()), timeout=60000
+                      )
 
                       for name, selector in panels.items():
                           text = page.locator(selector).inner_text(timeout=10000).strip()
@@ -66,6 +73,9 @@ jobs:
                   except PlaywrightTimeout:
                       failed = True
                       log("RESULT: live panels did not load before timeout; availability unknown.")
+                      for name, selector in panels.items():
+                          panel = page.locator(selector)
+                          log(f"{name}: {panel.inner_text(timeout=3000).strip() if panel.count() else '[panel absent]'}")
                       log("Page title: " + page.title())
                       log("Final page URL: " + page.url.split("?")[0])
                   finally:
