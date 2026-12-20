@@ -1,0 +1,160 @@
+name: TCF slot alerts (10 minutes)
+
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+  workflow_dispatch:
+    inputs:
+      test_notification:
+        description: 'Create a clearly labeled test notification (not a real slot)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: tcf-slot-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    # Do not consume private-repository compute minutes.
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TEST_NOTIFICATION: ${{ inputs.test_notification || false }}
+    steps:
+      - name: Install browser dependency (cloud only)
+        if: ${{ !inputs.test_notification }}
+        run: |
+          python -m pip install --disable-pip-version-check 'playwright==1.57.0'
+          python -m playwright install chromium
+      - name: Monitor and publish notification if new
+        shell: bash
+        run: |
+          python - <<'PY'
+          import base64, datetime, hashlib, json, os, re, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+
+          URL = "https://www.alliance-francaise.ca/en/exams/tests/informations-about-tcf-canada/tcf-canada"
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          API = "https://api.github.com/repos/" + REPO
+          STATE = "/contents/monitor-state.json"
+          RUN = "https://github.com/" + REPO + "/actions/runs/" + os.environ["GITHUB_RUN_ID"]
+          WHEN = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+          TARGET = re.compile(r"\b(North\s+York|Mississauga)\b", re.I)
+
+          def request(path, method="GET", payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              req = urllib.request.Request(API + path, data=data, method=method, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "Content-Type": "application/json",
+                  "User-Agent": "tcf-canada-slot-monitor"
+              })
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  return json.load(response)
+
+          def issue(title, body):
+              result = request("/issues", "POST", {"title": title, "body": body})
+              print("Notification issue created: " + result["html_url"])
+
+          if os.environ.get("TEST_NOTIFICATION", "").lower() == "true":
+              issue("[TEST ONLY] TCF notification check",
+                    "This is a simulated notification, not an available exam.\n\n"
+                    "The monitor watches North York and Mississauga.\n\n"
+                    f"Official page: {URL}\n\nTest run: {RUN}")
+              raise SystemExit(0)
+
+          try:
+              raw = request(STATE)
+              previous = json.loads(base64.b64decode(raw["content"]))
+              sha = raw["sha"]
+          except urllib.error.HTTPError as exc:
+              if exc.code != 404: raise
+              previous, sha = {"seen": [], "error": False}, None
+
+          def save(state):
+              if state == previous: return
+              payload = {"message": "Update public slot-monitor state",
+                         "content": base64.b64encode((json.dumps(state, sort_keys=True) + "\n").encode()).decode()}
+              if sha: payload["sha"] = sha
+              request(STATE, "PUT", payload)
+
+          try:
+              from playwright.sync_api import sync_playwright
+              panels = {"E-TCF (computer-based)": "#datetime_344", "P-TCF (paper-based)": "#datetime_347"}
+              matches = []
+              with sync_playwright() as pw:
+                  browser = pw.chromium.launch()
+                  try:
+                      page = browser.new_page()
+                      response = page.goto(URL, wait_until="domcontentloaded", timeout=45000)
+                      if not response or response.status >= 400:
+                          raise RuntimeError("Registration page HTTP error")
+                      page.wait_for_function(
+                          """selectors => selectors.every(selector => {
+                              const panel = document.querySelector(selector);
+                              if (!panel) return false;
+                              const text = panel.innerText.trim();
+                              return text.length > 0 && !/loading|please wait/i.test(text);
+                          })""", arg=list(panels.values()), timeout=60000)
+                      if urlsplit(page.url).path != urlsplit(URL).path:
+                          raise RuntimeError("Unexpected registration page URL")
+                      for exam, selector in panels.items():
+                          panel = page.locator(selector)
+                          visible = panel.inner_text(timeout=10000).strip()
+                          if visible.casefold() == "no sessions currently available":
+                              print(exam + ": no sessions listed")
+                              continue
+                          if not re.search(r"\b(North\s+York|Mississauga|Oakville|Toronto|Spadina|Markham)\b", visible, re.I):
+                              raise RuntimeError("Unrecognized exam listing structure")
+                          # Prefer rows/cards that include both a target centre and date-like text.
+                          rows = panel.evaluate("""panel => [...panel.querySelectorAll('tr, .card, .course, .list-group-item')]
+                              .filter(e => e.getClientRects().length && /North\\s+York|Mississauga/i.test(e.innerText))
+                              .map(e => e.innerText.trim()).filter(Boolean)""")
+                          candidates = [r for r in rows if TARGET.search(r) and re.search(r"\d", r)]
+                          if candidates:
+                              # Keep smallest distinct rows; avoid duplicate parent cards.
+                              candidates = list(dict.fromkeys(candidates))
+                              candidates = [r for r in candidates if not any(s != r and s in r for s in candidates)]
+                          elif TARGET.search(visible):
+                              candidates = [visible]
+                          for entry in candidates:
+                              normal = " ".join(entry.split())
+                              key = hashlib.sha256((exam + "\n" + normal).encode()).hexdigest()
+                              matches.append((key, exam, entry[:5000]))
+                      print("Target listing groups detected:", len(matches))
+                  finally:
+                      browser.close()
+          except Exception as exc:
+              # Preserve last known listing state on errors, alert once per outage.
+              print("Live listing inaccessible/incomplete:", type(exc).__name__)
+              if not previous.get("error"):
+                  issue("[MONITOR ERROR] TCF availability unknown",
+                        f"The live listing could not be verified at {WHEN}. This does not mean there are no slots.\n\nOfficial page: {URL}\n\nRun details: {RUN}")
+                  save({"seen": previous.get("seen", []), "error": True})
+              raise SystemExit(1)
+
+          seen = set(previous.get("seen", []))
+          unique = {key: (exam, entry) for key, exam, entry in matches}
+          new = [(key, exam, entry) for key, (exam, entry) in unique.items() if key not in seen]
+          if new:
+              sections = []
+              for key, exam, entry in new:
+                  # Remove control characters; render website text literally, not as instructions.
+                  text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", entry)
+                  # Markdown indentation prevents active HTML or mention syntax in listing text.
+                  sections.append(exam + "\n\n" + "\n".join("    " + line for line in text.splitlines()))
+              issue("TCF Canada: new or changed North York / Mississauga listing",
+                    f"Detected at {WHEN}. This is a public listing change, not a confirmed reservation; verify the date, centre and availability on the official page immediately.\n\n"
+                    + "\n\n".join(sections) + f"\n\nOfficial registration: {URL}\n\nRun: {RUN}")
+          else:
+              print("No new or changed target listings; no slot notification.")
+          save({"seen": sorted(unique), "error": False})
+          PY
